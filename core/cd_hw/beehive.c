@@ -395,25 +395,31 @@ static int parse_manifest(struct beehive *hv, const char *text, size_t len, char
     return set_err(err, err_size, "this is an SNES (MSU-1) pack; load it with the Snes9x Beehive core");
   if (hv->rom_entry < 0)
     return set_err(err, err_size, "manifest.json lists no ROM");
-  if (!hv->has_disc || hv->data_entry < 0 || hv->tracks < 2)
+  if (!hv->has_disc || hv->tracks < 1)
     return set_err(err, err_size, "this Mega Drive pack has no disc");
 
-  /* The rules Genesis Plus GX relies on when it builds a TOC from a CHD. */
-  if (!((hv->sector_size == 2048 && hv->mode == 1) || (hv->sector_size == 2352 && (hv->mode == 1 || hv->mode == 2))))
-    return set_err(err, err_size, "the disc's data track format isn't supported");
-  if ((uint64_t)hv->data_sectors * hv->sector_size != hv->entries[hv->data_entry].size)
-    return set_err(err, err_size, "the disc's data track is the wrong size");
+  /* The rules Genesis Plus GX relies on when it builds a TOC from a CHD.
+     Track 1 is data when the pack has a data track; every other track, and
+     track 1 of an audio-only disc (most MSU-MD games), is audio. */
+  if (hv->data_entry >= 0)
+  {
+    if (!((hv->sector_size == 2048 && hv->mode == 1) || (hv->sector_size == 2352 && (hv->mode == 1 || hv->mode == 2))))
+      return set_err(err, err_size, "the disc's data track format isn't supported");
+    if ((uint64_t)hv->data_sectors * hv->sector_size != hv->entries[hv->data_entry].size)
+      return set_err(err, err_size, "the disc's data track is the wrong size");
+    if (hv->toc[0].end != hv->data_sectors)
+      return set_err(err, err_size, "the disc's table of contents is damaged");
+  }
   for (i = 0; i < hv->tracks; i++)
   {
     struct beehive_cd_track *t = &hv->toc[i];
-    if (t->number != i + 1 || t->audio != (i > 0) || t->end < t->start ||
+    if (t->number != i + 1 || t->audio != (i > 0 || hv->data_entry < 0) || t->end < t->start ||
         (i > 0 && t->start < hv->toc[i - 1].end))
       return set_err(err, err_size, "the disc's table of contents is damaged");
     if (t->audio && t->entry < 0)
       return set_err(err, err_size, "an audio track on the disc has no audio in the pack");
   }
-  if (hv->toc[0].start != 0 || hv->toc[0].end != hv->data_sectors ||
-      hv->disc_end < hv->toc[hv->tracks - 1].end)
+  if (hv->toc[0].start != 0 || hv->disc_end < hv->toc[hv->tracks - 1].end)
     return set_err(err, err_size, "the disc's table of contents is damaged");
   return BEEHIVE_OK;
 }

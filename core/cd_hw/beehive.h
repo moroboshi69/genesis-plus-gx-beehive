@@ -60,7 +60,7 @@ struct beehive
 
   /* disc packs */
   int                     has_disc;
-  int                     data_entry;
+  int                     data_entry;        /* -1 for an audio-only disc */
   int                     sector_size;       /* 2048 or 2352 */
   int                     mode;              /* 1 or 2 */
   int                     data_sectors;

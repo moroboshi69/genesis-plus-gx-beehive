@@ -447,7 +447,9 @@ int cdd_load(char *filename, char *header)
 
     /* open CHD file */
 #ifdef USE_BEEHIVE
-    if (chd_open_file(beehive_stream_file(fd), CHD_OPEN_READ, NULL, &cdd.chd.file) != CHDERR_NONE)
+    /* The libchdr built with the libretro core reads a plain RFILE; the core's
+       own chd.h declares the argument as a cdStream, which is the wrapper here. */
+    if (chd_open_file((void *)beehive_stream_file(fd), CHD_OPEN_READ, NULL, &cdd.chd.file) != CHDERR_NONE)
 #else
     if (chd_open_file(fd, CHD_OPEN_READ, NULL, &cdd.chd.file) != CHDERR_NONE)
 #endif
@@ -1354,33 +1356,39 @@ int cdd_load(char *filename, char *header)
    game's CHD. Returns 1, or -1 if the disc can't be mounted. */
 int cdd_load_hive(struct beehive *hv, char *header)
 {
-  const struct beehive_entry *e = &hv->entries[hv->data_entry];
+  const struct beehive_entry *e;
   cdStream *fd;
-  int i;
+  int i, first_audio = 0;
 
   cdd_unload();
 
-  /* DATA track */
-  fd = beehive_stream_open_slice(hv->path, (int64_t)e->offset, (int64_t)e->size);
-  if (!fd)
-    return (-1);
-  cdd.sectorSize = hv->sector_size;
-  cdd.toc.tracks[0].type = (hv->mode == 2) ? TYPE_MODE2 : TYPE_MODE1;
-  cdd.toc.tracks[0].fd = fd;
-  cdd.toc.tracks[0].start = 0;
-  cdd.toc.tracks[0].end = hv->toc[0].end;
+  /* DATA track, if the disc has one (most MSU-MD discs are audio only) */
+  if (hv->data_entry >= 0)
+  {
+    e = &hv->entries[hv->data_entry];
+    fd = beehive_stream_open_slice(hv->path, (int64_t)e->offset, (int64_t)e->size);
+    if (!fd)
+      return (-1);
+    cdd.sectorSize = hv->sector_size;
+    cdd.toc.tracks[0].type = (hv->mode == 2) ? TYPE_MODE2 : TYPE_MODE1;
+    cdd.toc.tracks[0].fd = fd;
+    cdd.toc.tracks[0].start = 0;
+    cdd.toc.tracks[0].end = hv->toc[0].end;
 
-  /* copy CD image header + security code (skip RAW sector 16-byte header) */
-  cdStreamSeek(fd, (cdd.sectorSize == 2048) ? 0 : 16, SEEK_SET);
-  cdStreamRead(header, 0x210, 1, fd);
-  cdStreamSeek(fd, 0, SEEK_SET);
+    /* copy CD image header + security code (skip RAW sector 16-byte header) */
+    cdStreamSeek(fd, (cdd.sectorSize == 2048) ? 0 : 16, SEEK_SET);
+    cdStreamRead(header, 0x210, 1, fd);
+    cdStreamSeek(fd, 0, SEEK_SET);
+
+    cdd.toc.last = 1;
+    first_audio = 1;
+  }
 
   /* mark the disc loaded so that cdd_unload closes what is opened below */
   cdd.loaded = HW_ADDON_MEGACD;
-  cdd.toc.last = 1;
 
   /* AUDIO tracks */
-  for (i = 1; i < hv->tracks; i++)
+  for (i = first_audio; i < hv->tracks; i++)
   {
     const struct beehive_cd_track *t = &hv->toc[i];
     track_t *track = &cdd.toc.tracks[i];

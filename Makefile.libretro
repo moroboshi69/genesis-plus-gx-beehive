@@ -71,7 +71,7 @@ else ifneq ($(findstring MINGW,$(shell uname -a)),)
 	system_platform = win
 endif
 
-TARGET_NAME := genesis_plus_gx
+TARGET_NAME := genesis_plus_gx_beehive
 
 LIBS := -lm
 
