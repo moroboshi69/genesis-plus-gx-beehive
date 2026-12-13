@@ -835,6 +835,9 @@ ifeq ($(HAVE_CHD), 1)
 	DEFINES += -DUSE_LIBCHDR
 endif
 
+# Beehive (.hive) packs: MSU-MD games with Ogg Vorbis CD audio
+DEFINES += -DUSE_BEEHIVE
+
 ifeq ($(USE_PER_SOUND_CHANNELS_CONFIG), 1)
 DEFINES += -DUSE_PER_SOUND_CHANNELS_CONFIG
 endif

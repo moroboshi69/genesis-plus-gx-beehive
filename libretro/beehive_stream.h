@@ -1,0 +1,49 @@
+/***************************************************************************************
+ *  Genesis Plus GX - CD stream wrapper for Beehive (.hive) packs.
+ *
+ *  Replaces the libretro build's cdStream (a bare RFILE, see osd.h) with a
+ *  small wrapper that is either a whole file, behaving exactly as before, or
+ *  a slice of one: a track stored inside a .hive pack, which then reads, seeks
+ *  and reports its size as if it were a file of its own. The CD drive code and
+ *  the Vorbis decoder need no other change to play a pack's tracks.
+ *
+ *  Redistributions may not be sold, nor may they be used in a commercial
+ *  product or activity. (Genesis Plus GX license; see LICENSE.txt.)
+ ****************************************************************************************/
+
+#ifndef _BEEHIVE_STREAM_H_
+#define _BEEHIVE_STREAM_H_
+
+#include <stddef.h>
+#include <stdint.h>
+#include <streams/file_stream.h>
+
+typedef struct beehive_stream
+{
+  RFILE   *file;
+  int      slice;    /* 0: the whole file, passed through */
+  int64_t  base;     /* slice: where it starts in the file */
+  int64_t  size;     /* slice: its length */
+  int64_t  pos;      /* slice: position within it */
+} beehive_stream;
+
+beehive_stream *beehive_stream_open(const char *path);
+beehive_stream *beehive_stream_open_slice(const char *path, int64_t base, int64_t size);
+int      beehive_stream_close(beehive_stream *s);
+size_t   beehive_stream_read(void *buf, size_t size, size_t count, beehive_stream *s);
+int      beehive_stream_seek(beehive_stream *s, int64_t offset, int whence);
+int64_t  beehive_stream_tell(beehive_stream *s);
+char    *beehive_stream_gets(char *buf, size_t len, beehive_stream *s);
+
+/* The underlying file of a whole-file stream, for libchdr (which takes an RFILE). */
+RFILE   *beehive_stream_file(beehive_stream *s);
+
+#define cdStream             beehive_stream
+#define cdStreamOpen(fname)  beehive_stream_open(fname)
+#define cdStreamClose        beehive_stream_close
+#define cdStreamRead         beehive_stream_read
+#define cdStreamSeek         beehive_stream_seek
+#define cdStreamTell         beehive_stream_tell
+#define cdStreamGets         beehive_stream_gets
+
+#endif

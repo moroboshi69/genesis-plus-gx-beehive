@@ -164,6 +164,10 @@ extern int load_archive(char *filename, unsigned char *buffer, int maxsize, char
 extern void ROMCheatUpdate(void);
 extern retro_log_printf_t log_cb;
 
+#ifdef USE_BEEHIVE
+#include "beehive_stream.h"   /* defines cdStream: whole files or slices of a .hive */
+#endif
+
 #ifndef cdStream
 #define cdStream            RFILE
 #define cdStreamOpen(fname) rfopen(fname, "rb")

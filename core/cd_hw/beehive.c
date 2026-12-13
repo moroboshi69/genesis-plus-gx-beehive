@@ -1,0 +1,472 @@
+/***************************************************************************************
+ *  Genesis Plus GX - Beehive (.hive) packs. See beehive.h.
+ *
+ *  Redistributions may not be sold, nor may they be used in a commercial
+ *  product or activity. (Genesis Plus GX license; see LICENSE.txt.)
+ ****************************************************************************************/
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <streams/file_stream.h>
+
+#include "beehive.h"
+#include "json_min.h"
+
+#define MANIFEST_NAME   "manifest.json"
+#define MANIFEST_MAX    (1024 * 1024)
+#define EOCD_MIN        22
+#define EOCD_SEARCH     (0xFFFF + EOCD_MIN)
+
+struct beehive *beehive_loaded = NULL;
+
+static int set_err(char *err, size_t err_size, const char *msg)
+{
+  if (err && err_size)
+  {
+    strncpy(err, msg, err_size - 1);
+    err[err_size - 1] = 0;
+  }
+  return BEEHIVE_BROKEN;
+}
+
+static uint32_t rd16(const uint8_t *p) { return p[0] | (p[1] << 8); }
+static uint32_t rd32(const uint8_t *p) { return p[0] | (p[1] << 8) | (p[2] << 16) | ((uint32_t)p[3] << 24); }
+
+int beehive_is_hive_name(const char *path)
+{
+  size_t n = path ? strlen(path) : 0;
+  const char *e;
+  if (n < 5)
+    return 0;
+  e = path + n - 5;
+  return e[0] == '.' && (e[1] | 0x20) == 'h' && (e[2] | 0x20) == 'i' &&
+         (e[3] | 0x20) == 'v' && (e[4] | 0x20) == 'e';
+}
+
+/* Reads the zip's central directory: every entry's name, data offset and size.
+   Entries must be stored (method 0); packs over 4 GB (zip64) aren't needed for
+   MSU-MD and are refused. */
+static int read_directory(struct beehive *hv, RFILE *f)
+{
+  uint8_t *tail, *dir = NULL, *p;
+  int64_t fsize, tail_len, i;
+  uint32_t dir_off = 0, dir_size = 0, count = 0, n;
+  int found = 0;
+
+  filestream_seek(f, 0, RETRO_VFS_SEEK_POSITION_END);
+  fsize = filestream_tell(f);
+  if (fsize < EOCD_MIN)
+    return 0;
+  tail_len = fsize < EOCD_SEARCH ? fsize : EOCD_SEARCH;
+  tail = (uint8_t *)malloc((size_t)tail_len);
+  if (!tail)
+    return 0;
+  filestream_seek(f, fsize - tail_len, RETRO_VFS_SEEK_POSITION_START);
+  if (filestream_read(f, tail, tail_len) != tail_len)
+  {
+    free(tail);
+    return 0;
+  }
+  for (i = tail_len - EOCD_MIN; i >= 0; i--)
+  {
+    if (rd32(tail + i) == 0x06054b50)
+    {
+      count = rd16(tail + i + 10);
+      dir_size = rd32(tail + i + 12);
+      dir_off = rd32(tail + i + 16);
+      found = 1;
+      break;
+    }
+  }
+  free(tail);
+  if (!found || count == 0 || count == 0xFFFF || dir_off == 0xFFFFFFFF ||
+      (int64_t)dir_off + dir_size > fsize)
+    return 0;
+
+  dir = (uint8_t *)malloc(dir_size);
+  hv->entries = (struct beehive_entry *)calloc(count, sizeof(*hv->entries));
+  if (!dir || !hv->entries)
+    goto fail;
+  filestream_seek(f, dir_off, RETRO_VFS_SEEK_POSITION_START);
+  if (filestream_read(f, dir, dir_size) != (int64_t)dir_size)
+    goto fail;
+
+  for (p = dir, n = 0; n < count; n++)
+  {
+    uint32_t name_len, extra_len, comment_len, method, size, local;
+    uint8_t lh[30];
+    struct beehive_entry *e = &hv->entries[n];
+
+    if (p + 46 > dir + dir_size || rd32(p) != 0x02014b50)
+      goto fail;
+    method = rd16(p + 10);
+    size = rd32(p + 24);                         /* stored: compressed = uncompressed */
+    name_len = rd16(p + 28);
+    extra_len = rd16(p + 30);
+    comment_len = rd16(p + 32);
+    local = rd32(p + 42);
+    if (p + 46 + name_len > dir + dir_size || name_len >= BEEHIVE_NAME_MAX)
+      goto fail;
+    if (method != 0 || size == 0xFFFFFFFF || local == 0xFFFFFFFF)
+      goto fail;
+    memcpy(e->name, p + 46, name_len);
+    e->name[name_len] = 0;
+    e->size = size;
+
+    /* The data follows the local header, whose extra field can differ. */
+    filestream_seek(f, local, RETRO_VFS_SEEK_POSITION_START);
+    if (filestream_read(f, lh, 30) != 30 || rd32(lh) != 0x04034b50)
+      goto fail;
+    e->offset = (uint64_t)local + 30 + rd16(lh + 26) + rd16(lh + 28);
+    if (e->offset + e->size > (uint64_t)fsize)
+      goto fail;
+    p += 46 + name_len + extra_len + comment_len;
+  }
+  hv->count = (int)count;
+  free(dir);
+  return 1;
+
+fail:
+  free(dir);
+  free(hv->entries);
+  hv->entries = NULL;
+  return 0;
+}
+
+static int find_entry(const struct beehive *hv, const char *name)
+{
+  int i;
+  for (i = 0; i < hv->count; i++)
+    if (!strcmp(hv->entries[i].name, name))
+      return i;
+  return -1;
+}
+
+static int path_ok(const char *p)
+{
+  return p[0] && p[0] != '/' && !strstr(p, "..") && !strchr(p, '\\');
+}
+
+int64_t beehive_read_entry(const struct beehive *hv, int i, void *buf, int64_t max)
+{
+  RFILE *f;
+  int64_t n;
+  if (i < 0 || i >= hv->count)
+    return -1;
+  n = (int64_t)hv->entries[i].size < max ? (int64_t)hv->entries[i].size : max;
+  f = filestream_open(hv->path, RETRO_VFS_FILE_ACCESS_READ, RETRO_VFS_FILE_ACCESS_HINT_NONE);
+  if (!f)
+    return -1;
+  filestream_seek(f, (int64_t)hv->entries[i].offset, RETRO_VFS_SEEK_POSITION_START);
+  n = filestream_read(f, buf, n);
+  filestream_close(f);
+  return n;
+}
+
+/* "toc": [ {number, type, start, end}, ... ] */
+static int parse_toc(struct json_cur *c, struct beehive *hv, char *err, size_t err_size)
+{
+  char key[32], str[16];
+  uint64_t v;
+  if (!beehive_json_array_begin(c))
+    return 0;
+  while (beehive_json_array_next(c))
+  {
+    struct beehive_cd_track *t;
+    int have = 0;
+    if (hv->tracks >= BEEHIVE_MAX_TRACKS)
+      return set_err(err, err_size, "the disc has more than 99 tracks"), 0;
+    t = &hv->toc[hv->tracks];
+    t->entry = -1;
+    if (!beehive_json_object_begin(c))
+      return 0;
+    while (beehive_json_object_next(c, key, sizeof(key)))
+    {
+      if (!strcmp(key, "type"))
+      {
+        if (beehive_json_read_string(c, str, sizeof(str)))
+          t->audio = !strcmp(str, "audio"), have |= 2;
+      }
+      else if (!strcmp(key, "number") || !strcmp(key, "start") || !strcmp(key, "end"))
+      {
+        if (!beehive_json_read_uint(c, &v))
+          return 0;
+        if (v > 99 * 60 * 75 || (key[0] == 'n' && (v < 1 || v > 99)))
+          return set_err(err, err_size, "a disc track entry is out of range"), 0;
+        if (key[0] == 'n')
+          t->number = (int)v, have |= 1;
+        else if (key[0] == 's')
+          t->start = (int)v, have |= 4;
+        else
+          t->end = (int)v, have |= 8;
+      }
+      else
+        beehive_json_skip_value(c);
+    }
+    if (c->err || have != 15)
+      return set_err(err, err_size, "a disc track entry is incomplete"), 0;
+    hv->tracks++;
+  }
+  return !c->err;
+}
+
+/* "disc": { "data": {...}, "toc": [...], "end": N } */
+static int parse_disc(struct json_cur *c, struct beehive *hv, char *err, size_t err_size)
+{
+  char key[32], str[BEEHIVE_NAME_MAX];
+  uint64_t v;
+  if (!beehive_json_object_begin(c))
+    return 0;
+  while (beehive_json_object_next(c, key, sizeof(key)))
+  {
+    if (!strcmp(key, "data"))
+    {
+      if (!beehive_json_object_begin(c))
+        return 0;
+      while (beehive_json_object_next(c, key, sizeof(key)))
+      {
+        if (!strcmp(key, "path") && beehive_json_read_string(c, str, sizeof(str)))
+        {
+          if (!path_ok(str) || (hv->data_entry = find_entry(hv, str)) < 0)
+            return set_err(err, err_size, "the disc's data track is missing"), 0;
+        }
+        else if (!strcmp(key, "sector_size") || !strcmp(key, "mode") || !strcmp(key, "sectors"))
+        {
+          if (!beehive_json_read_uint(c, &v))
+            return 0;
+          if (v > 99 * 60 * 75)
+            return set_err(err, err_size, "the disc's data track is out of range"), 0;
+          if (!strcmp(key, "sector_size"))
+            hv->sector_size = (int)v;
+          else if (!strcmp(key, "mode"))
+            hv->mode = (int)v;
+          else
+            hv->data_sectors = (int)v;
+        }
+        else if (!c->err)
+          beehive_json_skip_value(c);
+      }
+    }
+    else if (!strcmp(key, "toc"))
+    {
+      if (!parse_toc(c, hv, err, err_size))
+        return 0;
+    }
+    else if (!strcmp(key, "end"))
+    {
+      if (!beehive_json_read_uint(c, &v))
+        return 0;
+      if (v > 99 * 60 * 75)
+        return set_err(err, err_size, "the disc is too long"), 0;
+      hv->disc_end = (int)v;
+    }
+    else if (!c->err)
+      beehive_json_skip_value(c);
+  }
+  hv->has_disc = !c->err;
+  return !c->err;
+}
+
+/* One element of "tracks": the audio track's entry, matched to the TOC. */
+static int parse_track(struct json_cur *c, struct beehive *hv, char *err, size_t err_size)
+{
+  char key[32], str[BEEHIVE_NAME_MAX];
+  uint64_t v, number = 0, samples = 0;
+  int entry = -1, vorbis = 0, i;
+  if (!beehive_json_object_begin(c))
+    return 0;
+  while (beehive_json_object_next(c, key, sizeof(key)))
+  {
+    if (!strcmp(key, "number") && beehive_json_read_uint(c, &v))
+      number = v;
+    else if (!strcmp(key, "path") && beehive_json_read_string(c, str, sizeof(str)))
+    {
+      if (!path_ok(str) || (entry = find_entry(hv, str)) < 0)
+        return set_err(err, err_size, "a track listed in the manifest is missing"), 0;
+    }
+    else if (!strcmp(key, "codec") && beehive_json_read_string(c, str, sizeof(str)))
+      vorbis = !strcmp(str, "vorbis");
+    else if (!strcmp(key, "samples") && beehive_json_read_uint(c, &v))
+      samples = v;
+    else if (!c->err)
+      beehive_json_skip_value(c);
+  }
+  if (c->err)
+    return 0;
+  if (!vorbis)
+    return set_err(err, err_size, "this pack's CD audio isn't Ogg Vorbis, which is all this core plays"), 0;
+  for (i = 0; i < hv->tracks; i++)
+  {
+    struct beehive_cd_track *t = &hv->toc[i];
+    if (t->audio && (uint64_t)t->number == number)
+    {
+      if (samples != (uint64_t)(t->end - t->start) * 588)
+        return set_err(err, err_size, "a track's length doesn't match the disc's table of contents"), 0;
+      t->entry = entry;
+      return 1;
+    }
+  }
+  return set_err(err, err_size, "a track isn't on the disc"), 0;
+}
+
+static int parse_manifest(struct beehive *hv, const char *text, size_t len, char *err, size_t err_size)
+{
+  struct json_cur c;
+  char key[32], str[BEEHIVE_NAME_MAX];
+  uint64_t v;
+  int have_format = 0, have_version = 0, i;
+
+  beehive_json_init(&c, text, len);
+  if (!beehive_json_object_begin(&c))
+    return set_err(err, err_size, "manifest.json is not a JSON object");
+  while (beehive_json_object_next(&c, key, sizeof(key)))
+  {
+    if (!strcmp(key, "format") && beehive_json_read_string(&c, str, sizeof(str)))
+    {
+      if (strcmp(str, "beehive"))
+        return BEEHIVE_NOT_A_HIVE;
+      have_format = 1;
+    }
+    else if (!strcmp(key, "version") && beehive_json_read_uint(&c, &v))
+    {
+      if (v != 1)
+        return set_err(err, err_size, "this pack uses a newer Beehive format; update the core");
+      have_version = 1;
+    }
+    else if (!strcmp(key, "system") && beehive_json_read_string(&c, str, sizeof(str)))
+    {
+      if (!strcmp(str, "megadrive"))
+        hv->system = BEEHIVE_SYSTEM_MEGADRIVE;
+      else if (!strcmp(str, "snes"))
+        hv->system = BEEHIVE_SYSTEM_SNES;
+      else
+        return set_err(err, err_size, "this pack is for a system this core doesn't emulate");
+    }
+    else if (!strcmp(key, "title"))
+      beehive_json_read_string(&c, hv->title, sizeof(hv->title));
+    else if (!strcmp(key, "rom"))
+    {
+      if (!beehive_json_object_begin(&c))
+        break;
+      while (beehive_json_object_next(&c, key, sizeof(key)))
+      {
+        if (!strcmp(key, "path") && beehive_json_read_string(&c, str, sizeof(str)))
+        {
+          const char *dot = strrchr(str, '.');
+          if (!path_ok(str) || (hv->rom_entry = find_entry(hv, str)) < 0)
+            return set_err(err, err_size, "the ROM listed in the manifest is missing");
+          if (dot && strlen(dot + 1) < sizeof(hv->rom_ext))
+            strcpy(hv->rom_ext, dot + 1);
+        }
+        else if (!c.err)
+          beehive_json_skip_value(&c);
+      }
+    }
+    else if (!strcmp(key, "disc"))
+    {
+      if (!parse_disc(&c, hv, err, err_size))
+        return BEEHIVE_BROKEN;
+    }
+    else if (!strcmp(key, "tracks"))
+    {
+      /* "disc" comes before "tracks" in packs Beehive writes; a pack with them
+         the other way round is refused rather than half read. */
+      if (!hv->has_disc)
+      {
+        beehive_json_skip_value(&c);
+        continue;
+      }
+      if (!beehive_json_array_begin(&c))
+        break;
+      while (beehive_json_array_next(&c))
+        if (!parse_track(&c, hv, err, err_size))
+          return BEEHIVE_BROKEN;
+    }
+    else if (!c.err)
+      beehive_json_skip_value(&c);
+  }
+  if (c.err)
+    return set_err(err, err_size, "manifest.json is damaged");
+  if (!have_format || !have_version)
+    return set_err(err, err_size, "manifest.json has no format or version");
+  if (hv->system != BEEHIVE_SYSTEM_MEGADRIVE)
+    return set_err(err, err_size, "this is an SNES (MSU-1) pack; load it with the Snes9x Beehive core");
+  if (hv->rom_entry < 0)
+    return set_err(err, err_size, "manifest.json lists no ROM");
+  if (!hv->has_disc || hv->data_entry < 0 || hv->tracks < 2)
+    return set_err(err, err_size, "this Mega Drive pack has no disc");
+
+  /* The rules Genesis Plus GX relies on when it builds a TOC from a CHD. */
+  if (!((hv->sector_size == 2048 && hv->mode == 1) || (hv->sector_size == 2352 && (hv->mode == 1 || hv->mode == 2))))
+    return set_err(err, err_size, "the disc's data track format isn't supported");
+  if ((uint64_t)hv->data_sectors * hv->sector_size != hv->entries[hv->data_entry].size)
+    return set_err(err, err_size, "the disc's data track is the wrong size");
+  for (i = 0; i < hv->tracks; i++)
+  {
+    struct beehive_cd_track *t = &hv->toc[i];
+    if (t->number != i + 1 || t->audio != (i > 0) || t->end < t->start ||
+        (i > 0 && t->start < hv->toc[i - 1].end))
+      return set_err(err, err_size, "the disc's table of contents is damaged");
+    if (t->audio && t->entry < 0)
+      return set_err(err, err_size, "an audio track on the disc has no audio in the pack");
+  }
+  if (hv->toc[0].start != 0 || hv->toc[0].end != hv->data_sectors ||
+      hv->disc_end < hv->toc[hv->tracks - 1].end)
+    return set_err(err, err_size, "the disc's table of contents is damaged");
+  return BEEHIVE_OK;
+}
+
+int beehive_open(struct beehive *hv, const char *path, char *err, size_t err_size)
+{
+  RFILE *f;
+  char *manifest;
+  int result;
+
+  memset(hv, 0, sizeof(*hv));
+  hv->rom_entry = hv->data_entry = -1;
+  if (err && err_size)
+    err[0] = 0;
+  if (!path || strlen(path) >= sizeof(hv->path))
+    return BEEHIVE_NOT_A_HIVE;
+  strcpy(hv->path, path);
+
+  f = filestream_open(path, RETRO_VFS_FILE_ACCESS_READ, RETRO_VFS_FILE_ACCESS_HINT_NONE);
+  if (!f)
+    return BEEHIVE_NOT_A_HIVE;
+  if (!read_directory(hv, f))
+  {
+    filestream_close(f);
+    return BEEHIVE_NOT_A_HIVE;
+  }
+  filestream_close(f);
+
+  /* The manifest must be the first entry: that is what makes a zip a hive. */
+  if (strcmp(hv->entries[0].name, MANIFEST_NAME) || hv->entries[0].size > MANIFEST_MAX)
+  {
+    beehive_close(hv);
+    return BEEHIVE_NOT_A_HIVE;
+  }
+  manifest = (char *)malloc((size_t)hv->entries[0].size + 1);
+  if (!manifest || beehive_read_entry(hv, 0, manifest, (int64_t)hv->entries[0].size) != (int64_t)hv->entries[0].size)
+  {
+    free(manifest);
+    beehive_close(hv);
+    return set_err(err, err_size, "can't read manifest.json");
+  }
+  result = parse_manifest(hv, manifest, (size_t)hv->entries[0].size, err, err_size);
+  free(manifest);
+  if (result != BEEHIVE_OK)
+    beehive_close(hv);
+  return result;
+}
+
+void beehive_close(struct beehive *hv)
+{
+  if (beehive_loaded == hv)
+    beehive_loaded = NULL;
+  free(hv->entries);
+  memset(hv, 0, sizeof(*hv));
+  hv->rom_entry = hv->data_entry = -1;
+}

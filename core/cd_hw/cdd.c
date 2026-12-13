@@ -37,6 +37,9 @@
  ****************************************************************************************/
 #include "shared.h"
 #include "megasd.h"
+#ifdef USE_BEEHIVE
+#include "beehive.h"
+#endif
 
 extern int8 audio_hard_disable;
 
@@ -414,6 +417,12 @@ int cdd_load(char *filename, char *header)
   /* first unmount any loaded disc */
   cdd_unload();
 
+#ifdef USE_BEEHIVE
+  /* a Beehive pack is a cartridge game; its disc is mounted by cdd_load_hive */
+  if (beehive_is_hive_name(filename))
+    return (0);
+#endif
+
   /* open file */
   fd = cdStreamOpen(filename);
   if (!fd)
@@ -437,7 +446,11 @@ int cdd_load(char *filename, char *header)
       "PGTYPE:%15s PGSUB:%15s POSTGAP:%d";
 
     /* open CHD file */
+#ifdef USE_BEEHIVE
+    if (chd_open_file(beehive_stream_file(fd), CHD_OPEN_READ, NULL, &cdd.chd.file) != CHDERR_NONE)
+#else
     if (chd_open_file(fd, CHD_OPEN_READ, NULL, &cdd.chd.file) != CHDERR_NONE)
+#endif
     {
       chd_close(cdd.chd.file);
       cdStreamClose(fd);
@@ -1333,6 +1346,86 @@ int cdd_load(char *filename, char *header)
   /* no CD image file loaded */
   return 0;
 }
+
+#if defined(USE_BEEHIVE) && (defined(USE_LIBTREMOR) || defined(USE_LIBVORBIS))
+/* Mounts the disc of a Beehive pack (an MSU-MD game): the data track and every
+   Ogg Vorbis audio track are read as slices of the pack, and the TOC comes from
+   its manifest, where the packager wrote it as cdd_load would build it from the
+   game's CHD. Returns 1, or -1 if the disc can't be mounted. */
+int cdd_load_hive(struct beehive *hv, char *header)
+{
+  const struct beehive_entry *e = &hv->entries[hv->data_entry];
+  cdStream *fd;
+  int i;
+
+  cdd_unload();
+
+  /* DATA track */
+  fd = beehive_stream_open_slice(hv->path, (int64_t)e->offset, (int64_t)e->size);
+  if (!fd)
+    return (-1);
+  cdd.sectorSize = hv->sector_size;
+  cdd.toc.tracks[0].type = (hv->mode == 2) ? TYPE_MODE2 : TYPE_MODE1;
+  cdd.toc.tracks[0].fd = fd;
+  cdd.toc.tracks[0].start = 0;
+  cdd.toc.tracks[0].end = hv->toc[0].end;
+
+  /* copy CD image header + security code (skip RAW sector 16-byte header) */
+  cdStreamSeek(fd, (cdd.sectorSize == 2048) ? 0 : 16, SEEK_SET);
+  cdStreamRead(header, 0x210, 1, fd);
+  cdStreamSeek(fd, 0, SEEK_SET);
+
+  /* mark the disc loaded so that cdd_unload closes what is opened below */
+  cdd.loaded = HW_ADDON_MEGACD;
+  cdd.toc.last = 1;
+
+  /* AUDIO tracks */
+  for (i = 1; i < hv->tracks; i++)
+  {
+    const struct beehive_cd_track *t = &hv->toc[i];
+    track_t *track = &cdd.toc.tracks[i];
+    vorbis_info *info;
+
+    e = &hv->entries[t->entry];
+    fd = beehive_stream_open_slice(hv->path, (int64_t)e->offset, (int64_t)e->size);
+    if (!fd)
+      goto fail;
+    if (ov_open_callbacks(fd, &track->vf, 0, 0, cb))
+    {
+      cdStreamClose(fd);
+      goto fail;
+    }
+    track->fd = fd;
+    cdd.toc.last = i + 1;
+
+    /* stereo @44.1kHz only, and exactly as long as the TOC says */
+    info = ov_info(&track->vf, -1);
+    if (!info || (info->rate != 44100) || (info->channels != 2) ||
+        (ov_pcm_total(&track->vf, -1) != (ogg_int64_t)(t->end - t->start) * 588))
+      goto fail;
+
+    track->start = t->start;
+    track->end = t->end;
+
+    /* PCM sample offset of the track start, as for an Ogg Vorbis track in a CUE file */
+    track->offset = t->start * 588;
+
+#ifdef DISABLE_MANY_OGG_OPEN_FILES
+    /* close VORBIS file structure to save memory */
+    ogg_free(i);
+#endif
+  }
+
+  /* Lead-out */
+  cdd.toc.end = hv->disc_end;
+  cdd.toc.tracks[cdd.toc.last].start = cdd.toc.end;
+  return (1);
+
+fail:
+  cdd_unload();
+  return (-1);
+}
+#endif
 
 void cdd_unload(void)
 {

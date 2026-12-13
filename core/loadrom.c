@@ -39,6 +39,9 @@
 
 #include <ctype.h>
 #include "shared.h"
+#ifdef USE_BEEHIVE
+#include "cd_hw/beehive.h"
+#endif
 
 /*** ROM Information ***/
 #define ROMCONSOLE    256
@@ -743,6 +746,12 @@ int load_rom(char *filename)
   {
     int len;
     char fname[256];
+
+#ifdef USE_BEEHIVE
+    /* a Beehive pack (MSU-MD game) carries its own disc, in place of the .chd */
+    if (beehive_loaded && !cdd.loaded)
+      cdd_load_hive(beehive_loaded, (char *)cdc.ram);
+#endif
 
 #if defined(USE_LIBCHDR)
     /* automatically try to load associated .chd file if no .cue file CD image loaded yet */

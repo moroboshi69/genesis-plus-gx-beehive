@@ -40,6 +40,9 @@
  ****************************************************************************************/
 
 #ifndef _MSC_VER
+#ifdef USE_BEEHIVE
+#include "cd_hw/beehive.h"
+#endif
 #include <stdbool.h>
 #endif
 #include <stddef.h>
@@ -327,6 +330,16 @@ void error(char * fmt, ...)
    va_end(ap);
 }
 
+#ifdef USE_BEEHIVE
+static void show_beehive_msg(const char *text)
+{
+   struct retro_message msg;
+   msg.msg = text;
+   msg.frames = 300;
+   environ_cb(RETRO_ENVIRONMENT_SET_MESSAGE, &msg);
+}
+#endif
+
 static void show_rom_size_error_msg(void)
 {
    unsigned msg_interface_version = 0;
@@ -368,6 +381,41 @@ int load_archive(char *filename, unsigned char *buffer, int maxsize, char *exten
     memcpy(extension, &filename[strlen(filename) - 3], 3);
     extension[3] = 0;
   }
+
+#ifdef USE_BEEHIVE
+  /* A Beehive pack (MSU-MD game): load its cartridge ROM; its disc is mounted later */
+  if (maxsize >= 0x800000)
+  {
+    static struct beehive hive;
+    char err[256];
+    beehive_close(&hive);
+    if (beehive_is_hive_name(filename))
+    {
+      int64_t n;
+      if (beehive_open(&hive, filename, err, sizeof(err)) != BEEHIVE_OK)
+      {
+        log_cb(RETRO_LOG_ERROR, "Beehive: %s\n", err[0] ? err : "not a Beehive pack");
+        show_beehive_msg(err[0] ? err : "Not a Beehive pack");
+        return 0;
+      }
+      n = beehive_read_entry(&hive, hive.rom_entry, buffer, maxsize);
+      if (n <= 0 || (uint64_t)n != hive.entries[hive.rom_entry].size)
+      {
+        show_beehive_msg("Can't read the ROM in this Beehive pack");
+        beehive_close(&hive);
+        return 0;
+      }
+      if (extension)
+      {
+        strncpy(extension, hive.rom_ext, 3);
+        extension[3] = 0;
+      }
+      beehive_loaded = &hive;
+      log_cb(RETRO_LOG_INFO, "Beehive: %s, %d CD tracks\n", hive.title, hive.tracks);
+      return (int)n;
+    }
+  }
+#endif
 
   /* Check if this was called to load ROM file from the frontend (not BOOT ROM or Lock-On ROM files from the core) */
   if (maxsize >= 0x800000)
@@ -3121,7 +3169,7 @@ void retro_get_system_info(struct retro_system_info *info)
 #define GIT_VERSION ""
 #endif
    info->library_version = "v1.7.4" GIT_VERSION;
-   info->valid_extensions = "m3u|mdx|md|smd|gen|bin|cue|iso|chd|bms|sms|gg|sg|68k|sgd";
+   info->valid_extensions = "m3u|mdx|md|smd|gen|bin|cue|iso|chd|bms|sms|gg|sg|68k|sgd|hive";
    info->block_extract = false;
    info->need_fullpath = true;
 }
