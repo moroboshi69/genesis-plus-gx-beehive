@@ -383,7 +383,8 @@ int load_archive(char *filename, unsigned char *buffer, int maxsize, char *exten
   }
 
 #ifdef USE_BEEHIVE
-  /* A Beehive pack (MSU-MD game): load its cartridge ROM; its disc is mounted later */
+  /* A Beehive pack (MSU-MD game): load its cartridge ROM; its disc is mounted later.
+     (A Sega CD pack is mounted by cdd_load as a disc and never loaded here.) */
   if (maxsize >= 0x800000)
   {
     static struct beehive hive;
@@ -396,6 +397,13 @@ int load_archive(char *filename, unsigned char *buffer, int maxsize, char *exten
       {
         log_cb(RETRO_LOG_ERROR, "Beehive: %s\n", err[0] ? err : "not a Beehive pack");
         show_beehive_msg(err[0] ? err : "Not a Beehive pack");
+        return 0;
+      }
+      if (hive.system == BEEHIVE_SYSTEM_MEGACD)
+      {
+        /* cdd_load mounts a Sega CD pack as a disc; it only gets here if that failed */
+        show_beehive_msg("Can't read the disc in this Sega CD pack; it may be damaged");
+        beehive_close(&hive);
         return 0;
       }
       n = beehive_read_entry(&hive, hive.rom_entry, buffer, maxsize);

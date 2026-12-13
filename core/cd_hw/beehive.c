@@ -232,6 +232,15 @@ static int parse_disc(struct json_cur *c, struct beehive *hv, char *err, size_t 
           if (!path_ok(str) || (hv->data_entry = find_entry(hv, str)) < 0)
             return set_err(err, err_size, "the disc's data track is missing"), 0;
         }
+        else if (!strcmp(key, "codec") && beehive_json_read_string(c, str, sizeof(str)))
+        {
+          if (!strcmp(str, "raw"))
+            hv->data_codec = BEEHIVE_CODEC_RAW;
+          else if (!strcmp(str, "zstd-seekable"))
+            hv->data_codec = BEEHIVE_CODEC_ZSTD;
+          else
+            return set_err(err, err_size, "the disc's data track is stored in a way this core can't read"), 0;
+        }
         else if (!strcmp(key, "sector_size") || !strcmp(key, "mode") || !strcmp(key, "sectors"))
         {
           if (!beehive_json_read_uint(c, &v))
@@ -339,6 +348,8 @@ static int parse_manifest(struct beehive *hv, const char *text, size_t len, char
     {
       if (!strcmp(str, "megadrive"))
         hv->system = BEEHIVE_SYSTEM_MEGADRIVE;
+      else if (!strcmp(str, "megacd"))
+        hv->system = BEEHIVE_SYSTEM_MEGACD;
       else if (!strcmp(str, "snes"))
         hv->system = BEEHIVE_SYSTEM_SNES;
       else
@@ -391,12 +402,21 @@ static int parse_manifest(struct beehive *hv, const char *text, size_t len, char
     return set_err(err, err_size, "manifest.json is damaged");
   if (!have_format || !have_version)
     return set_err(err, err_size, "manifest.json has no format or version");
-  if (hv->system != BEEHIVE_SYSTEM_MEGADRIVE)
+  if (hv->system == BEEHIVE_SYSTEM_SNES)
     return set_err(err, err_size, "this is an SNES (MSU-1) pack; load it with the Snes9x Beehive core");
-  if (hv->rom_entry < 0)
+  if (hv->system == BEEHIVE_SYSTEM_MEGADRIVE && hv->rom_entry < 0)
     return set_err(err, err_size, "manifest.json lists no ROM");
+  if (hv->system == BEEHIVE_SYSTEM_MEGACD && hv->rom_entry >= 0)
+    return set_err(err, err_size, "manifest.json is damaged: a Sega CD pack has no ROM");
   if (!hv->has_disc || hv->tracks < 1)
-    return set_err(err, err_size, "this Mega Drive pack has no disc");
+    return set_err(err, err_size, hv->system == BEEHIVE_SYSTEM_MEGACD ? "this Sega CD pack has no disc"
+                                                                       : "this Mega Drive pack has no disc");
+  if (hv->system == BEEHIVE_SYSTEM_MEGACD && hv->data_entry < 0)
+    return set_err(err, err_size, "this Sega CD pack has no data track");
+#ifndef USE_LIBCHDR
+  if (hv->data_entry >= 0 && hv->data_codec == BEEHIVE_CODEC_ZSTD)
+    return set_err(err, err_size, "this core was built without zstd, so it can't read this pack's disc");
+#endif
 
   /* The rules Genesis Plus GX relies on when it builds a TOC from a CHD.
      Track 1 is data when the pack has a data track; every other track, and
@@ -405,7 +425,9 @@ static int parse_manifest(struct beehive *hv, const char *text, size_t len, char
   {
     if (!((hv->sector_size == 2048 && hv->mode == 1) || (hv->sector_size == 2352 && (hv->mode == 1 || hv->mode == 2))))
       return set_err(err, err_size, "the disc's data track format isn't supported");
-    if ((uint64_t)hv->data_sectors * hv->sector_size != hv->entries[hv->data_entry].size)
+    /* (a compressed track's size is checked when it is opened) */
+    if (hv->data_codec == BEEHIVE_CODEC_RAW &&
+        (uint64_t)hv->data_sectors * hv->sector_size != hv->entries[hv->data_entry].size)
       return set_err(err, err_size, "the disc's data track is the wrong size");
     if (hv->toc[0].end != hv->data_sectors)
       return set_err(err, err_size, "the disc's table of contents is damaged");

@@ -4,7 +4,7 @@
  *  Links the libretro core's own objects and mounts the test packs in
  *  tests/fixtures (fake discs, no real game; see make_fixtures.sh) through the
  *  same code the core uses: the manifest reader, the libretro loader hook, and
- *  the CD drive's cdd_load_hive. The audio checks decode each track through its
+ *  the CD drive's cdd_load and cdd_load_hive. The audio checks decode each track through its
  *  slice of the pack and count the test tone's cycles, so a wrong offset, a
  *  wrong length or a leaked pregap shows up as a wrong pitch or duration.
  *
@@ -206,6 +206,100 @@ static void data_disc(void)
   beehive_close(&hv);
 }
 
+/* The user data make_test_disc.py put in a fake Sega CD's data sector. */
+static int segacd_byte(int sector, int i)
+{
+  static const char boot[] = "SEGADISCSYSTEM  ";
+  if (sector == 0 && i < 16)
+    return (unsigned char)boot[i];
+  return ((sector * 13 + i * 7) ^ (i >> 3)) & 0xFF;
+}
+
+static int segacd_sectors_ok(const unsigned char *buf, int first, int count)
+{
+  int s, i, ok = 1;
+  for (s = 0; s < count; s++)
+    for (i = 0; i < 2048; i++)
+      ok &= buf[s * 2048 + i] == segacd_byte(first + s, i);
+  return ok;
+}
+
+static void sega_cd_disc(void)
+{
+  struct beehive hv;
+  char err[256];
+  char header[0x210];
+  static unsigned char buf[3 * 2352];
+  long frames;
+
+  printf("Sega CD disc\n");
+  if (beehive_open(&hv, fixture("segacd.hive"), err, sizeof(err)) != BEEHIVE_OK)
+  {
+    printf("  FAIL: can't open segacd.hive: %s\n", err);
+    failures++;
+    return;
+  }
+  CHECK(hv.system == BEEHIVE_SYSTEM_MEGACD && hv.rom_entry < 0);
+  CHECK(hv.data_codec == BEEHIVE_CODEC_ZSTD && hv.sector_size == 2048 && hv.data_sectors == 300);
+  beehive_close(&hv);
+
+  /* the CD loader mounts a Sega CD pack itself, like a CD image */
+  memset(header, 0x55, sizeof(header));
+  if (cdd_load((char *)fixture("segacd.hive"), header) != 1 || cdd.loaded != HW_ADDON_MEGACD)
+  {
+    printf("  FAIL: cdd_load didn't mount segacd.hive\n");
+    failures++;
+    cdd_unload();
+    return;
+  }
+  CHECK(!memcmp(header, "SEGADISCSYSTEM", 14));
+  CHECK(cdd.sectorSize == 2048 && cdd.toc.tracks[0].type == 1);
+  CHECK(cdd.toc.last == 3);
+  CHECK(cdd.toc.tracks[0].start == 0 && cdd.toc.tracks[0].end == 300);
+  CHECK(cdd.toc.tracks[1].start == 450 && cdd.toc.tracks[1].end == 502);
+  CHECK(cdd.toc.tracks[2].start == 652 && cdd.toc.tracks[2].end == 690);
+  CHECK(cdd.toc.end == 690 && cdd.toc.tracks[3].start == 690);
+
+  /* data sectors, read the way cdd_read_data does: one in the middle, two
+     across a 256 KiB frame boundary (sectors 127|128), the last one, and
+     the first again after that (back to an earlier frame) */
+  CHECK(cdStreamSeek(cdd.toc.tracks[0].fd, 77 * 2048, SEEK_SET) == 0);
+  CHECK(cdStreamRead(buf, 2048, 1, cdd.toc.tracks[0].fd) == 1 && segacd_sectors_ok(buf, 77, 1));
+  CHECK(cdStreamSeek(cdd.toc.tracks[0].fd, 127 * 2048, SEEK_SET) == 0);
+  CHECK(cdStreamRead(buf, 2048, 2, cdd.toc.tracks[0].fd) == 2 && segacd_sectors_ok(buf, 127, 2));
+  CHECK(cdStreamSeek(cdd.toc.tracks[0].fd, 299 * 2048, SEEK_SET) == 0);
+  CHECK(cdStreamRead(buf, 2048, 2, cdd.toc.tracks[0].fd) == 1 && segacd_sectors_ok(buf, 299, 1));
+  CHECK(cdStreamTell(cdd.toc.tracks[0].fd) == 300 * 2048);
+  CHECK(cdStreamSeek(cdd.toc.tracks[0].fd, 0, SEEK_SET) == 0);
+  CHECK(cdStreamRead(buf, 2048, 1, cdd.toc.tracks[0].fd) == 1 && segacd_sectors_ok(buf, 0, 1));
+
+  /* track 2: 52 sectors of 330 Hz; track 3: 38 sectors of 550 Hz */
+  CHECK(near(count_cycles(1, &frames), 52 * 330 / 75));
+  CHECK(frames == 52 * 588);
+  CHECK(near(count_cycles(2, &frames), 38 * 550 / 75));
+  CHECK(frames == 38 * 588);
+  cdd_unload();
+
+  /* a raw track (one sector isn't Mode 1) reads as 2352-byte sectors */
+  if (cdd_load((char *)fixture("segacd-raw.hive"), header) != 1)
+  {
+    printf("  FAIL: cdd_load didn't mount segacd-raw.hive\n");
+    failures++;
+  }
+  else
+  {
+    CHECK(cdd.sectorSize == 2352 && !memcmp(header, "SEGADISCSYSTEM", 14));
+    CHECK(cdStreamSeek(cdd.toc.tracks[0].fd, 7 * 2352, SEEK_SET) == 0);
+    CHECK(cdStreamRead(buf, 2352, 2, cdd.toc.tracks[0].fd) == 2);
+    CHECK(buf[15] == 2 && buf[2352 + 15] == 1 && segacd_sectors_ok(buf + 2352 + 16, 8, 1));
+  }
+  cdd_unload();
+
+  /* a damaged data track isn't mounted, and the loader then says why */
+  CHECK(cdd_load((char *)fixture("segacd-damaged.hive"), header) == 0);
+  CHECK(cdd.loaded == 0);
+}
+
 static void refusals(void)
 {
   struct beehive hv;
@@ -220,7 +314,7 @@ static void refusals(void)
   CHECK(beehive_open(&hv, fixture("make_fixtures.sh"), err, sizeof(err)) == BEEHIVE_NOT_A_HIVE);
   CHECK(beehive_open(&hv, fixture("missing.hive"), err, sizeof(err)) == BEEHIVE_NOT_A_HIVE);
 
-  /* the CD loader leaves .hive files to cdd_load_hive */
+  /* the CD loader leaves a Mega Drive pack's disc to cdd_load_hive */
   CHECK(cdd_load((char *)fixture("audio-disc.hive"), header) == 0);
   CHECK(cdd.loaded == 0);
 }
@@ -244,6 +338,12 @@ static void loader_hook(void)
   CHECK(beehive_loaded == NULL);
   CHECK(strstr(last_message, "Snes9x Beehive") != NULL);
 
+  /* a Sega CD pack only gets here if cdd_load couldn't mount its disc */
+  last_message[0] = 0;
+  n = load_archive((char *)fixture("segacd-damaged.hive"), buffer, sizeof(buffer), extension);
+  CHECK(n == 0);
+  CHECK(strstr(last_message, "Can't read the disc") != NULL);
+
   /* the core loading its own files (BIOS, lock-on) must not open a pack */
   n = load_archive((char *)fixture("audio-disc.hive"), buffer, 0x40000, extension);
   CHECK(beehive_loaded == NULL);
@@ -262,6 +362,7 @@ int main(int argc, char **argv)
 
   audio_only_disc();
   data_disc();
+  sega_cd_disc();
   refusals();
   loader_hook();
 

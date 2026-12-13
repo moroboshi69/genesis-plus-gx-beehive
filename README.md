@@ -1,20 +1,25 @@
 # Genesis Plus GX Beehive
 
-This fork of the Genesis Plus GX libretro core also plays **Beehive packs** (`.hive`): an
-MSU-MD game's ROM and its CD audio, compressed to Ogg Vorbis, in one file. Packs are made
-with the [Beehive packager](https://github.com/moroboshi69/beehive) from a game's `.md` and
-`.chd` (format: its `SPEC.md`, section 9). Everything else is stock Genesis Plus GX.
+This fork of the Genesis Plus GX libretro core also plays **Beehive packs** (`.hive`), made
+with the [Beehive packager](https://github.com/moroboshi69/beehive) (format: its `SPEC.md`,
+sections 9 and 10). Everything else is stock Genesis Plus GX.
 
-- Load a `.hive` like any other game. As with every MSU-MD game, a Sega CD BIOS
-  (`bios_CD_U.bin`, `bios_CD_E.bin` or `bios_CD_J.bin`) must be in the system folder.
+- **MSU-MD packs**: a game's `.md` ROM and its CD audio, compressed to Ogg Vorbis, in one file.
+- **Sega CD packs**: a disc's data track compressed with seekable zstd and its CD audio as
+  Ogg Vorbis, in one file. The core boots it as a Sega CD, just like the `.chd`. Multi-disc
+  games work with an `.m3u` list of packs.
+- Load a `.hive` like any other game. Both kinds need a Sega CD BIOS (`bios_CD_U.bin`,
+  `bios_CD_E.bin` or `bios_CD_J.bin`) in the system folder.
 - The core is named "Genesis Plus GX Beehive" (`genesis_plus_gx_beehive_libretro`), so it
   installs alongside the stock core.
 - Builds for ARM64 Linux handhelds and Android come from CI (`.github/workflows/beehive.yml`).
 - Tests: `make -C tests check` (no BIOS or real game needed; see `tests/beehive_test.c`).
 
 Where the code is: `core/cd_hw/beehive.c` reads the pack; `cdd_load_hive` in
-`core/cd_hw/cdd.c` mounts its disc; `libretro/beehive_stream.c` reads each track as a slice
-of the pack; `load_archive` in `libretro/libretro.c` loads the pack's ROM.
+`core/cd_hw/cdd.c` mounts its disc (`cdd_load` calls it for a Sega CD pack);
+`libretro/beehive_stream.c` reads each track as a slice of the pack, decoding a compressed
+data track one zstd frame at a time; `load_archive` in `libretro/libretro.c` loads an MSU-MD
+pack's ROM.
 
 ----
 

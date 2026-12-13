@@ -2,10 +2,13 @@
  *  Genesis Plus GX - Beehive (.hive) packs
  *
  *  A .hive file is a zip archive with every entry stored (uncompressed) and
- *  manifest.json as its first entry. Disc packs ("system": "megadrive") hold an
- *  MSU-MD game: the cartridge ROM, the CD's data track as raw sectors, every CD
- *  audio track as Ogg Vorbis, and the CD's table of contents. Format:
- *  https://github.com/moroboshi69/beehive (SPEC.md, section 9).
+ *  manifest.json as its first entry. Disc packs hold the CD's data track, every
+ *  CD audio track as Ogg Vorbis, and the CD's table of contents:
+ *  - "system": "megadrive" is an MSU-MD game: a cartridge ROM too, and the data
+ *    track (if any) stored raw;
+ *  - "system": "megacd" is a Sega CD game: no ROM, and the data track stored as
+ *    seekable zstd.
+ *  Format: https://github.com/moroboshi69/beehive (SPEC.md, sections 9 and 10).
  *
  *  This reads the archive directory and the manifest. The CD drive code
  *  (cdd.c) mounts the disc from it, reading each track as a slice of the pack
@@ -27,6 +30,10 @@
 
 #define BEEHIVE_SYSTEM_SNES       0
 #define BEEHIVE_SYSTEM_MEGADRIVE  1
+#define BEEHIVE_SYSTEM_MEGACD     2
+
+#define BEEHIVE_CODEC_RAW         0
+#define BEEHIVE_CODEC_ZSTD        1   /* seekable zstd */
 
 #define BEEHIVE_NAME_MAX      256
 #define BEEHIVE_MAX_TRACKS    99
@@ -61,6 +68,7 @@ struct beehive
   /* disc packs */
   int                     has_disc;
   int                     data_entry;        /* -1 for an audio-only disc */
+  int                     data_codec;        /* BEEHIVE_CODEC_* */
   int                     sector_size;       /* 2048 or 2352 */
   int                     mode;              /* 1 or 2 */
   int                     data_sectors;

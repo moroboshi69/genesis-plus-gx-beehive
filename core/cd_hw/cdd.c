@@ -418,9 +418,23 @@ int cdd_load(char *filename, char *header)
   cdd_unload();
 
 #ifdef USE_BEEHIVE
-  /* a Beehive pack is a cartridge game; its disc is mounted by cdd_load_hive */
+  /* A Beehive pack: a Sega CD pack is a disc, mounted here like a CD image.
+     Any other pack (an MSU-MD game) is a cartridge, whose disc is mounted by
+     cdd_load_hive once the cartridge is loaded; and a pack that can't be read
+     is left for load_archive to report. */
   if (beehive_is_hive_name(filename))
+  {
+#if defined(USE_LIBTREMOR) || defined(USE_LIBVORBIS)
+    static struct beehive hv;
+    int mounted = 0;
+    if ((beehive_open(&hv, filename, NULL, 0) == BEEHIVE_OK) && (hv.system == BEEHIVE_SYSTEM_MEGACD))
+      mounted = (cdd_load_hive(&hv, header) > 0);
+    beehive_close(&hv);
+    return (mounted);
+#else
     return (0);
+#endif
+  }
 #endif
 
   /* open file */
@@ -1350,10 +1364,11 @@ int cdd_load(char *filename, char *header)
 }
 
 #if defined(USE_BEEHIVE) && (defined(USE_LIBTREMOR) || defined(USE_LIBVORBIS))
-/* Mounts the disc of a Beehive pack (an MSU-MD game): the data track and every
-   Ogg Vorbis audio track are read as slices of the pack, and the TOC comes from
-   its manifest, where the packager wrote it as cdd_load would build it from the
-   game's CHD. Returns 1, or -1 if the disc can't be mounted. */
+/* Mounts the disc of a Beehive pack (an MSU-MD or Sega CD game): the data track
+   and every Ogg Vorbis audio track are read as slices of the pack, and the TOC
+   comes from its manifest, where the packager wrote it as cdd_load would build
+   it from the game's CHD. A compressed data track reads as its sectors. Returns
+   1, or -1 if the disc can't be mounted. */
 int cdd_load_hive(struct beehive *hv, char *header)
 {
   const struct beehive_entry *e;
@@ -1366,9 +1381,17 @@ int cdd_load_hive(struct beehive *hv, char *header)
   if (hv->data_entry >= 0)
   {
     e = &hv->entries[hv->data_entry];
-    fd = beehive_stream_open_slice(hv->path, (int64_t)e->offset, (int64_t)e->size);
+    if (hv->data_codec == BEEHIVE_CODEC_ZSTD)
+      fd = beehive_stream_open_zstd(hv->path, (int64_t)e->offset, (int64_t)e->size);
+    else
+      fd = beehive_stream_open_slice(hv->path, (int64_t)e->offset, (int64_t)e->size);
     if (!fd)
       return (-1);
+    if (fd->size != (int64_t)hv->data_sectors * hv->sector_size)
+    {
+      cdStreamClose(fd);
+      return (-1);
+    }
     cdd.sectorSize = hv->sector_size;
     cdd.toc.tracks[0].type = (hv->mode == 2) ? TYPE_MODE2 : TYPE_MODE1;
     cdd.toc.tracks[0].fd = fd;
