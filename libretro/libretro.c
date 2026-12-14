@@ -1,3 +1,4 @@
+/* Modified in 2026 by Sean B. Moore: Beehive (.hive) support. */
 /****************************************************************************
  *  libretro.c
  *

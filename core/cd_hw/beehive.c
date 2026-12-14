@@ -1,3 +1,5 @@
+/* Beehive support for Genesis Plus GX. Copyright (c) 2026 Sean B. Moore.
+   Released under the same licence as Genesis Plus GX (see LICENSE.txt). */
 /***************************************************************************************
  *  Genesis Plus GX - Beehive (.hive) packs. See beehive.h.
  *

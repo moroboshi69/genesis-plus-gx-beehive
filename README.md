@@ -21,6 +21,9 @@ Where the code is: `core/cd_hw/beehive.c` reads the pack; `cdd_load_hive` in
 data track one zstd frame at a time; `load_archive` in `libretro/libretro.c` loads an MSU-MD
 pack's ROM.
 
+The Beehive support is by Sean B. Moore (2026) and, like the rest of the core, is under the
+Genesis Plus GX licence (`LICENSE.txt`): free, but not for commercial use.
+
 ----
 
 [![Build Status](https://travis-ci.org/libretro/Genesis-Plus-GX.svg?branch=master)](https://travis-ci.org/libretro/Genesis-Plus-GX)
